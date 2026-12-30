@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { supabase } from "./lib/supabase";
 import { useStore, uid, nowMs, expiryOf, explain, historyStart, loadCurrent, saveCurrent, clearCurrent, installOffline } from "./lib/offline";
+import { buildReport, monthData, monthName } from "./lib/rapport";
 import type { Product, Debt, Sale, SaleItem, Shop, Current, Store, Op } from "./lib/offline";
 
 // ── STYLE ─────────────────────────────────────────────────────────
@@ -52,7 +53,7 @@ const appCSS = `
   .field span{display:block;font-size:14px;font-weight:500;margin-bottom:6px}
   .field input{width:100%;height:48px;padding:0 12px;font-size:16px;background:var(--carte);border:1px solid var(--bord);border-radius:10px}
   .sb input::placeholder{color:#6B7D75}
-  .note{padding:11px 14px;border-radius:10px;font-size:14px;margin-bottom:14px}
+  .sb .note{padding:11px 14px;border-radius:10px;font-size:14px;margin-bottom:14px}
   .note.ok{background:var(--vert-pale);color:var(--vert)}
   .note.bad{background:var(--rouge-pale);color:var(--rouge)}
   .todo>:last-child,.menu>:last-child{border-bottom:0}
@@ -95,6 +96,7 @@ const ICONS:Record<string,string> = {
   chart:"M5 20V11M12 20V4M19 20v-6",
   shop:"M4 9l1.5-5h13L20 9M4 9h16M5 9v11h14V9M10 20v-6h4v6",
   help:"M21 12a9 9 0 11-18 0 9 9 0 0118 0zM9.5 9.5a2.5 2.5 0 114 2c-.9.6-1.5 1.1-1.5 2.2M12 17v.01",
+  file:"M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6",
   chat:"M4 20l1.5-4.5A8 8 0 1112 20a8 8 0 01-4-1z",
   out:"M14 4H6v16h8M10 12h10M17 9l3 3-3 3",
 };
@@ -703,8 +705,42 @@ const MenuRow = ({ icon, label, sub, onClick, danger }: { icon:string; label:str
   </button>
 );
 
-function Plus({ current, go, onLogout }: { current:Current; go:(p:string)=>void; onLogout:()=>void }) {
+function Rapport({ shop, store, showToast, open, onClose }: { shop:Shop; store:Store; showToast:ShowToast; open:boolean; onClose:()=>void }) {
+  const [ago,setAgo]=useState(0); // 0 = ce mois, 1 = mois dernier...
+  const now=new Date(nowMs()), month=new Date(now.getFullYear(),now.getMonth()-ago,1);
+  if(!open) return null;
+  const data=monthData(store.sales,store.debts,month), empty=data.sales.length===0&&data.debts.length===0;
+  const make=()=>buildReport(shop,store.products,store.debts,store.sales,data,month,now);
+  const canShare=typeof navigator.canShare==="function"&&navigator.canShare({files:[new File(["x"],"x.pdf",{type:"application/pdf"})]});
+  const download=()=>{
+    try{
+      const file=make(), url=URL.createObjectURL(file), a=document.createElement("a");
+      a.href=url;a.download=file.name;document.body.appendChild(a);a.click();a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      showToast("Rapport téléchargé");
+    }catch{showToast("Le rapport n'a pas pu être créé",false);}
+  };
+  const share=async()=>{
+    try{const file=make();await navigator.share({files:[file],title:file.name});}
+    catch(e){if((e as Error).name!=="AbortError")showToast("Envoi impossible, utilisez Télécharger",false);} // AbortError = annulé par l'utilisateur
+  };
+  return (
+    <Sheet open onClose={onClose} title="Rapport du mois">
+      <label className="field"><span>Mois</span><select value={ago} onChange={e=>setAgo(+e.target.value)} style={{width:"100%",height:48,padding:"0 10px",fontSize:16,background:"var(--carte)",border:"1px solid var(--bord)",borderRadius:10}}>{[0,1,2,3,4,5].map(i=><option key={i} value={i}>{monthName(new Date(now.getFullYear(),now.getMonth()-i,1))}{i===0?" (en cours)":""}</option>)}</select></label>
+      {!store.ready?<p className="note ok">Chargement...</p>:empty?<p className="note ok">Aucune activité ce mois-là.</p>:<div className="trio" style={{margin:"4px 0 18px"}}>
+        {[["Vendu",fmt(data.ca)],["Bénéfice",fmt(data.profit)],["Ventes",num(data.sales.length)]].map(([l,v])=><div key={l} className="stack" style={{gap:2}}><span className="soft">{l}</span><span className="strong">{v}</span></div>)}
+      </div>}
+      <p style={{color:"var(--doux)",lineHeight:1.5,marginBottom:14}}>Le PDF contient les totaux, les paiements, les produits vendus, les dettes et toutes les ventes du mois.</p>
+      {!store.online&&<p className="note" style={{background:"var(--orange-pale)",color:"var(--orange)"}}>Hors ligne : les ventes récentes de vos autres téléphones peuvent manquer.</p>}
+      {canShare&&<button className="btn main big wide" disabled={!store.ready||empty} onClick={share}>Envoyer le PDF</button>}
+      <button className={`btn wide ${canShare?"":"main big"}`} style={{marginTop:canShare?10:0}} disabled={!store.ready||empty} onClick={download}>Télécharger le PDF</button>
+    </Sheet>
+  );
+}
+
+function Plus({ current, store, showToast, go, onLogout }: { current:Current; store:Store; showToast:ShowToast; go:(p:string)=>void; onLogout:()=>void }) {
   const [guide,setGuide]=useState(false);
+  const [report,setReport]=useState(false);
   const { shop }=current, isPro=shop.plan==="pro", expiry=expiryOf(shop);
   const days=expiry?Math.max(0,Math.ceil((expiry.getTime()-nowMs())/86400000)):null;
   return (
@@ -717,14 +753,16 @@ function Plus({ current, go, onLogout }: { current:Current; go:(p:string)=>void;
         </section>
         <div className="card menu">
           <MenuRow icon="chart" label="Analyses" sub="Ventes, bénéfices et meilleurs produits" onClick={()=>go("analyses")}/>
+          <MenuRow icon="file" label="Rapport du mois" sub="Un PDF à garder ou à envoyer" onClick={()=>setReport(true)}/>
           <MenuRow icon="shop" label="Paramètres" sub="Boutique et mot de passe" onClick={()=>go("parametres")}/>
           <MenuRow icon="help" label="Mode d'emploi" onClick={()=>setGuide(true)}/>
           <MenuRow icon="chat" label="Contacter le support" sub="WhatsApp, +221 78 658 46 22" onClick={()=>window.open(waLink(SUPPORT,"Bonjour, j'ai besoin d'aide avec Sen Business"),"_blank")}/>
           <MenuRow icon="chat" label="Donner votre avis" onClick={()=>window.open(waLink(SUPPORT,"Bonjour, voici mon avis sur Sen Business : "),"_blank")}/>
           <MenuRow icon="out" label="Se déconnecter" danger onClick={onLogout}/>
         </div>
-        <p className="soft" style={{textAlign:"center"}}>Sen Business, version 2.0. Fait pour les commerçants du Sénégal.</p>
+        <p className="soft" style={{textAlign:"center"}}>Sen Business, version 2.2. Fait pour les commerçants du Sénégal.</p>
       </main>
+      <Rapport shop={shop} store={store} showToast={showToast} open={report} onClose={()=>setReport(false)}/>
       <Sheet open={guide} onClose={()=>setGuide(false)} title="Mode d'emploi">
         {GUIDE.map(([t,d])=><div key={t} style={{marginBottom:16}}><h2 style={{fontSize:15,marginBottom:3}}>{t}</h2><p style={{color:"var(--doux)",lineHeight:1.5}}>{d}</p></div>)}
       </Sheet>
@@ -913,7 +951,7 @@ export default function SenBusiness() {
       {page==="accueil"&&<Accueil shop={shop} store={store} status={status} go={go}/>}
       {page==="produits"&&<Produits store={store} showToast={showToast} openNew={openNew}/>}
       {page==="dettes"&&<Dettes store={store} showToast={showToast} shopName={shop.name}/>}
-      {page==="plus"&&<Plus current={current} go={go} onLogout={logout}/>}
+      {page==="plus"&&<Plus current={current} store={store} showToast={showToast} go={go} onLogout={logout}/>}
       {page==="analyses"&&<Analyses store={store} onBack={()=>go("plus")}/>}
       {page==="parametres"&&<Parametres current={current} onShop={onShop} showToast={showToast} onBack={()=>go("plus")}/>}
       <nav className="nav" aria-label="Navigation"><div className="col">
